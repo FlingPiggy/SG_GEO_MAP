@@ -171,11 +171,16 @@
       background: #c62828;
     }
 
+    .leaflet-top.leaflet-right { top: 65px; }
+    .leaflet-control-attribution { font-size: 10px; line-height: 14px; }
+
     /* Mobile */
     @media (max-width: 600px) {
+      .leaflet-top.leaflet-right { top: 0; }
+      .leaflet-control-attribution { font-size: 9px; line-height: 13px; }
       #toolbar {
         top: auto;
-        bottom: 10px;
+        bottom: 25px;
         left: 10px;
         right: 10px;
         max-width: none;
@@ -261,6 +266,8 @@
       minZoom: 11
     }).setView([1.3521, 103.8198], 12);
 
+    map.attributionControl.setPrefix(false);
+
     let searchMarker = null;
 
     window.addEventListener('load', () => map.invalidateSize());
@@ -292,11 +299,26 @@
     });
     map.addControl(drawControl);
 
-    // === OSM tile layer ===
-    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-      maxZoom: 19,
-      attribution: "&copy; OpenStreetMap"
-    }).addTo(map);
+    // === OneMap basemaps ===
+    const oneMapAttribution = '<img src="https://www.onemap.gov.sg/web-assets/images/logo/om_logo.png" style="height:13px;width:13px;vertical-align:middle;" alt="OneMap"/>&nbsp;<a href="https://www.onemap.gov.sg/" target="_blank" rel="noopener noreferrer">OneMap</a>&nbsp;&copy;&nbsp;contributors&nbsp;|&nbsp;<a href="https://www.sla.gov.sg/" target="_blank" rel="noopener noreferrer">Singapore Land Authority</a>';
+    map.createPane('baseMapPane');
+    map.getPane('baseMapPane').style.zIndex = 190;
+    function oneMapLayer(style) {
+      return L.tileLayer('https://www.onemap.gov.sg/maps/tiles/' + style + '/{z}/{x}/{y}.png', {
+        pane: 'baseMapPane', minZoom: 11, maxZoom: 19,
+        attribution: oneMapAttribution
+      });
+    }
+    const baseMaps = {
+      'OneMap Grey': oneMapLayer('Grey'),
+      'OneMap Default': oneMapLayer('Default'),
+      'OneMap GreyLite': oneMapLayer('GreyLite'),
+      'OneMap LandLot': oneMapLayer('LandLot'),
+      'OneMap Original': oneMapLayer('Original'),
+      'OneMap Night': oneMapLayer('Night')
+    };
+    baseMaps['OneMap Default'].addTo(map);
+    L.control.layers(baseMaps, null, {position: 'topright', collapsed: true}).addTo(map);
 
     // === Geology overlay (tiled) ===
     const imgBounds = L.latLngBounds(
@@ -346,7 +368,7 @@
       bindDeletePopup(layer, label);
     });
 
-    // === Search: OneMap API ===
+    // === Search: Photon + Nominatim ===
     const searchInput = document.getElementById("search-input");
     const searchResults = document.getElementById("search-results");
     let debounceTimer = null;
@@ -403,6 +425,7 @@
     function selectResult(index) {
       const r = currentResults[index];
       if (!r) return;
+      cancelSearch();
       const lat = parseFloat(r.LATITUDE);
       const lng = parseFloat(r.LONGITUDE);
       const fmt = formatResult(r);
@@ -432,34 +455,76 @@
       }
     };
 
-    async function doSearch(query) {
-      if (!query.trim()) {
-        searchResults.style.display = 'none';
-        return;
+    const endpoints = {
+      photon: 'https://photon.komoot.io/api/',
+      nominatim: 'https://nominatim.openstreetmap.org/search'
+    };
+    const cache = new Map();
+    let requestId = 0, controller, lastNominatim = 0;
+    function cancelSearch() {
+      ++requestId;
+      clearTimeout(debounceTimer);
+      if (controller) controller.abort();
+    }
+    function message(text) {
+      currentResults = []; activeIndex = -1;
+      searchResults.innerHTML = '';
+      const item = document.createElement('div');
+      item.className = 'search-result-item';
+      item.textContent = text;
+      searchResults.appendChild(item);
+      searchResults.style.display = 'block';
+    }
+    async function lookup(provider, query, signal) {
+      const key = provider + ':' + query.toLowerCase();
+      if (cache.has(key)) return cache.get(key);
+      const params = provider === 'photon'
+        ? {q: query, bbox: '103.55,1.1,104.15,1.5', limit: '10', lang: 'en'}
+        : {q: query, countrycodes: 'sg', format: 'jsonv2', limit: '5', addressdetails: '1'};
+      if (provider === 'nominatim') {
+        if (Date.now() - lastNominatim < 1100) throw new Error('Please wait before searching again');
+        lastNominatim = Date.now();
       }
-      const url = 'https://www.onemap.gov.sg/api/common/elastic/search?searchVal='
-        + encodeURIComponent(query) + '&returnGeom=Y&getAddrDetails=Y&pageNum=1';
-      try {
-        const res = await fetch(url);
-        const data = await res.json();
-        const results = (data.results || []).slice(0, 5);
-        if (!results.length) {
-          searchResults.innerHTML = '<div class="search-result-item" style="color:#999;">No results found</div>';
-          searchResults.style.display = 'block';
-          currentResults = [];
-          return;
-        }
-        renderResults(results);
-      } catch (err) {
-        console.error(err);
-        showToast('Search failed, please try again', 'error');
+      const res = await fetch(endpoints[provider] + '?' + new URLSearchParams(params), {signal});
+      if (!res.ok) throw new Error(provider + ' HTTP ' + res.status);
+      const data = await res.json();
+      const rows = provider === 'photon' ? data.features.map(f => {
+        const p = f.properties;
+        if (p.countrycode && p.countrycode.toUpperCase() !== 'SG') return null;
+        return {BUILDING: p.name || '', ADDRESS: [p.housenumber, p.street, p.city].filter(Boolean).join(' '), POSTAL: p.postcode || '', SEARCHVAL: p.name || p.street || p.postcode || '', LATITUDE: f.geometry.coordinates[1], LONGITUDE: f.geometry.coordinates[0]};
+      }) : data.map(r => ({BUILDING: r.name || '', ADDRESS: r.display_name, POSTAL: r.address?.postcode || '', SEARCHVAL: r.display_name, LATITUDE: r.lat, LONGITUDE: r.lon}));
+      const results = rows.filter(r => r && Number.isFinite(Number(r.LATITUDE)) && Number.isFinite(Number(r.LONGITUDE)) && sgBounds.contains([Number(r.LATITUDE), Number(r.LONGITUDE)])).slice(0, 5);
+      if (cache.size >= 200) cache.delete(cache.keys().next().value);
+      cache.set(key, results);
+      return results;
+    }
+    async function doSearch(query, submitted = false) {
+      cancelSearch();
+      query = query.trim();
+      if (query.length < 2) { searchResults.style.display = 'none'; return; }
+      const id = requestId;
+      controller = new AbortController();
+      const signal = controller.signal;
+      message('Searching...');
+      let results = [], failed = false;
+      try { results = await lookup('photon', query, signal); }
+      catch (err) { if (signal.aborted) return; failed = true; console.warn(err); }
+      if (id !== requestId) return;
+      if (!results.length && submitted) {
+        try { results = await lookup('nominatim', query, signal); failed = false; }
+        catch (err) { if (signal.aborted) return; failed = true; console.warn(err); }
       }
+      if (id !== requestId) return;
+      if (results.length) renderResults(results);
+      else message(submitted ? (failed ? 'Search unavailable. Please try again.' : 'No results found') : (failed ? 'Photon unavailable. Press Enter for backup search.' : 'No results. Press Enter for backup search.'));
     }
 
-    // Debounced input
+    // Debounced input: Photon only; Nominatim requires explicit submission.
     searchInput.addEventListener('input', () => {
-      clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(() => doSearch(searchInput.value), 300);
+      cancelSearch();
+      currentResults = []; activeIndex = -1;
+      searchResults.style.display = 'none';
+      debounceTimer = setTimeout(() => doSearch(searchInput.value), 850);
     });
 
     // Keyboard navigation
@@ -478,15 +543,17 @@
         if (activeIndex >= 0 && currentResults[activeIndex]) {
           selectResult(activeIndex);
         } else {
-          doSearch(searchInput.value);
+          doSearch(searchInput.value, true);
         }
       } else if (e.key === 'Escape') {
+        cancelSearch();
         searchResults.style.display = 'none';
       }
     });
 
     // Close dropdown on map click
     map.on('click', () => {
+      cancelSearch();
       searchResults.style.display = 'none';
     });
 
